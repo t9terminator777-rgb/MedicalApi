@@ -1,10 +1,13 @@
 using MedicalApi.Models;
 using MedicalApi.Services;
+using MedicalApi.Security;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 
 namespace MedicalApi.Controllers;
 
 [ApiController]
+[Authorize(Roles = Roles.Reception)]
 [Route("api/[controller]")]
 public sealed class GosReestrController(IGosReestr gosReestr) : ControllerBase
 {

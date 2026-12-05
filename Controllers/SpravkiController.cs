@@ -1,26 +1,40 @@
 using MedicalApi.Data;
 using MedicalApi.Models;
+using MedicalApi.Security;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.AspNetCore.Mvc;
 
 namespace MedicalApi.Controllers;
 
 [ApiController]
+[Authorize]
 [Route("api/[controller]")]
 public class SpravkiController(MedicalDbContext db) : ControllerBase
 {
     // Можно отфильтровать по пациенту или части названия и отсортировать по цене/дате.
+    [Authorize(Roles = Roles.PatientAndClinical)]
     [HttpGet]
-    public ActionResult<IEnumerable<Spravka>> GetAll(
+    public async Task<ActionResult<IEnumerable<Spravka>>> GetAll(
         [FromQuery] int? patientId,
         [FromQuery] string? search,
         [FromQuery] string? sortBy,
-        [FromQuery] string? order = "asc")
+        [FromQuery] string? order = "asc", CancellationToken ct = default)
     {
-        IEnumerable<Spravka> result = ClinicData.Spravki;
+        if (User.IsInRole(Roles.Patient))
+        {
+            if (User.GetPatientId() is not int ownId || (patientId.HasValue && patientId != ownId))
+                return Forbid();
+            patientId = ownId;
+        }
+        IQueryable<Spravka> result = db.Spravki.AsNoTracking();
         if (patientId.HasValue)
             result = result.Where(item => item.PatientId == patientId.Value);
         if (!string.IsNullOrWhiteSpace(search))
-            result = result.Where(item => item.Name.Contains(search, StringComparison.OrdinalIgnoreCase));
+        {
+            string pattern = search.Replace(@"\", @"\\").Replace("%", @"\%").Replace("_", @"\_");
+            result = result.Where(item => EF.Functions.ILike(item.Name, "%" + pattern + "%"));
+        }
 
         var descending = string.Equals(order, "desc", StringComparison.OrdinalIgnoreCase);
         result = (sortBy ?? "id").ToLowerInvariant() switch
@@ -30,16 +44,20 @@ public class SpravkiController(MedicalDbContext db) : ControllerBase
             _ => descending ? result.OrderByDescending(item => item.Id) : result.OrderBy(item => item.Id)
         };
 
-        return Ok(result.ToList());
+        return Ok(await result.ToListAsync(ct));
     }
 
+    [Authorize(Roles = Roles.PatientAndClinical)]
     [HttpGet("{id:int}")]
-    public ActionResult<Spravka> GetById(int id)
+    public async Task<ActionResult<Spravka>> GetById(int id, CancellationToken ct)
     {
-        var spravka = ClinicData.Spravki.FirstOrDefault(item => item.Id == id);
-        return spravka is null ? NotFound() : Ok(spravka);
+        var spravka = await db.Spravki.FindAsync([id], ct);
+        if (spravka is null)
+            return User.IsInRole(Roles.Patient) ? Forbid() : NotFound();
+        return User.CanReadPatient(spravka.PatientId) ? Ok(spravka) : Forbid();
     }
 
+    [Authorize(Roles = Roles.Clinical)]
     [HttpPost]
     public ActionResult<Spravka> Create(SpravkaRequest request)
     {
@@ -47,7 +65,7 @@ public class SpravkiController(MedicalDbContext db) : ControllerBase
         if (patient is null)
             return BadRequest(new { message = $"Пациент с Id {request.PatientId} не найден." });
 
-        var type = ClinicData.SpravkaTypes.FirstOrDefault(item => item.Id == request.SpravkaTypeId);
+        var type = db.SpravkaTypes.FirstOrDefault(item => item.Id == request.SpravkaTypeId);
         if (type is null)
             return BadRequest(new { message = $"Вид справки с Id {request.SpravkaTypeId} не найден." });
 
@@ -57,27 +75,28 @@ public class SpravkiController(MedicalDbContext db) : ControllerBase
 
         var spravka = new Spravka
         {
-            Id = ClinicData.NextSpravkaId(),
             PatientId = patient.Id,
             SpravkaTypeId = type.Id,
             Name = type.Name,
             Price = type.Price,
-            IssuedAt = issuedAt
+            IssuedAt = DateTime.SpecifyKind(issuedAt, DateTimeKind.Unspecified)
         };
-        ClinicData.Spravki.Add(spravka);
+        db.Spravki.Add(spravka);
+        db.SaveChanges();
         return CreatedAtAction(nameof(GetById), new { id = spravka.Id }, spravka);
     }
 
+    [Authorize(Roles = Roles.Clinical)]
     [HttpPut("{id:int}")]
     public ActionResult<Spravka> Update(int id, SpravkaRequest request)
     {
-        var spravka = ClinicData.Spravki.FirstOrDefault(item => item.Id == id);
+        var spravka = db.Spravki.Find(id);
         if (spravka is null)
             return NotFound(new { message = $"Справка с Id {id} не найдена." });
         var patient = db.Patients.FirstOrDefault(item => item.Id == request.PatientId);
         if (patient is null)
             return BadRequest(new { message = $"Пациент с Id {request.PatientId} не найден." });
-        var type = ClinicData.SpravkaTypes.FirstOrDefault(item => item.Id == request.SpravkaTypeId);
+        var type = db.SpravkaTypes.FirstOrDefault(item => item.Id == request.SpravkaTypeId);
         if (type is null)
             return BadRequest(new { message = $"Вид справки с Id {request.SpravkaTypeId} не найден." });
 
@@ -89,18 +108,21 @@ public class SpravkiController(MedicalDbContext db) : ControllerBase
         spravka.SpravkaTypeId = type.Id;
         spravka.Name = type.Name;
         spravka.Price = type.Price;
-        spravka.IssuedAt = issuedAt;
+        spravka.IssuedAt = DateTime.SpecifyKind(issuedAt, DateTimeKind.Unspecified);
+        db.SaveChanges();
         return Ok(spravka);
     }
 
+    [Authorize(Roles = Roles.ChiefDoctor)]
     [HttpDelete("{id:int}")]
     public IActionResult Delete(int id)
     {
-        var spravka = ClinicData.Spravki.FirstOrDefault(item => item.Id == id);
+        var spravka = db.Spravki.Find(id);
         if (spravka is null)
             return NotFound(new { message = $"Справка с Id {id} не найдена." });
 
-        ClinicData.Spravki.Remove(spravka);
+        db.Spravki.Remove(spravka);
+        db.SaveChanges();
         return NoContent();
     }
 }

@@ -1,37 +1,50 @@
+using System.Security.Cryptography;
 using MedicalApi.Data;
 using MedicalApi.Models;
+using MedicalApi.Security;
 using MedicalApi.Services;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
-using Npgsql;
 
 namespace MedicalApi.Controllers;
 
 [ApiController]
+[Authorize]
 [Route("api/[controller]")]
 public class PatientsController(MedicalDbContext db, IGosReestr gosReestr) : ControllerBase
 {
+    [Authorize(Roles = Roles.Staff)]
     [HttpGet]
-    public ActionResult<IEnumerable<Patient>> GetAll() => Ok(db.Patients.ToList());
+    public async Task<ActionResult<IEnumerable<Patient>>> GetAll(CancellationToken ct) =>
+        Ok(await db.Patients.AsNoTracking().OrderBy(p => p.Id).ToListAsync(ct));
 
+    [Authorize(Roles = Roles.All)]
     [HttpGet("{id:int}")]
-    public ActionResult<Patient> GetById(int id)
+    public async Task<ActionResult<Patient>> GetById(int id, CancellationToken ct)
     {
-        var patient = db.Patients.FirstOrDefault(item => item.Id == id);
+        if (!User.CanReadPatient(id))
+            return Forbid();
+
+        var patient = await db.Patients.FindAsync([id], ct);
         return patient is null ? NotFound() : Ok(patient);
     }
 
+    [Authorize(Roles = Roles.PatientAndClinical)]
     [HttpGet("{id:int}/spravki")]
-    public ActionResult<IEnumerable<Spravka>> GetPatientSpravki(int id)
+    public async Task<ActionResult<IEnumerable<Spravka>>> GetPatientSpravki(int id, CancellationToken ct)
     {
-        if (!db.Patients.Any(item => item.Id == id))
-            return NotFound(new { message = $"Пациент с Id {id} не найден." });
+        if (!User.CanReadPatient(id))
+            return Forbid();
+        if (!await db.Patients.AnyAsync(p => p.Id == id, ct))
+            return NotFound();
 
-        return Ok(ClinicData.Spravki.Where(item => item.PatientId == id).ToList());
+        return Ok(await db.Spravki.AsNoTracking().Where(s => s.PatientId == id).OrderBy(s => s.Id).ToListAsync(ct));
     }
 
+    [Authorize(Roles = Roles.Reception)]
     [HttpPost]
-    public async Task<ActionResult<Patient>> Create(CreatePatientRequest request, CancellationToken cancellationToken)
+    public async Task<ActionResult<Patient>> Create(CreatePatientRequest request, CancellationToken ct)
     {
         if (!Citizen.IsValidPin(request.Pin))
             return BadRequest(new { message = "ПИН должен содержать ровно 14 цифр." });
@@ -39,7 +52,7 @@ public class PatientsController(MedicalDbContext db, IGosReestr gosReestr) : Con
         Citizen? citizen;
         try
         {
-            citizen = await gosReestr.FindAsync(request.Pin!, cancellationToken);
+            citizen = await gosReestr.FindAsync(request.Pin!, ct);
         }
         catch (GosReestrUnavailableException)
         {
@@ -49,9 +62,6 @@ public class PatientsController(MedicalDbContext db, IGosReestr gosReestr) : Con
         if (citizen is null)
             return BadRequest(new { message = "ПИН не найден в госреестре." });
 
-        if (await db.Patients.AnyAsync(patient => patient.Pin == citizen.Pin, cancellationToken))
-            return Conflict(new { message = "Пациент с таким ПИН уже зарегистрирован." });
-
         var patient = new Patient
         {
             Pin = citizen.Pin,
@@ -59,52 +69,81 @@ public class PatientsController(MedicalDbContext db, IGosReestr gosReestr) : Con
             BirthDate = citizen.BirthDate.ToDateTime(TimeOnly.MinValue),
             Phone = request.Phone,
             Email = request.Email,
-            BloodType = request.BloodType
+            BloodType = request.BloodType,
+            Revision = Guid.NewGuid()
         };
 
         db.Patients.Add(patient);
         try
         {
-            await db.SaveChangesAsync(cancellationToken);
+            await db.SaveChangesAsync(ct);
         }
-        catch (DbUpdateException error) when (error.InnerException is PostgresException
-            { SqlState: PostgresErrorCodes.UniqueViolation, ConstraintName: "IX_Patients_Pin" })
+        catch (DbUpdateException ex) when (AccountRules.IsUniqueViolation(ex))
         {
-            return Conflict(new { message = "Пациент с таким ПИН уже зарегистрирован." });
+            return Conflict(new { message = "Карточка с таким ПИН уже есть." });
         }
 
         return CreatedAtAction(nameof(GetById), new { id = patient.Id }, patient);
     }
 
+    [Authorize(Roles = Roles.Reception)]
     [HttpPut("{id:int}")]
-    public ActionResult<Patient> Update(int id, Patient input)
+    public async Task<ActionResult<Patient>> Update(int id, PatientRequest input, CancellationToken ct)
     {
-        var patient = db.Patients.FirstOrDefault(item => item.Id == id);
+        if (InvalidBirthDate(input.BirthDate))
+            return BadRequest(new { message = "Укажите дату рождения, которая уже наступила." });
+        var patient = await db.Patients.FindAsync([id], ct);
         if (patient is null)
-            return NotFound(new { message = $"Пациент с Id {id} не найден." });
-        if (input.BirthDate == default || input.BirthDate.Date > DateTime.Today)
-            return BadRequest(new { message = "Дата рождения не может быть пустой или находиться в будущем." });
+            return NotFound();
 
-        patient.Name = input.Name;
-        patient.BirthDate = input.BirthDate;
-        patient.Phone = input.Phone;
-        patient.Email = input.Email;
-        patient.BloodType = input.BloodType;
-        db.SaveChanges();
+        CopyCard(input, patient);
+        await db.SaveChangesAsync(ct);
         return Ok(patient);
     }
 
+    [Authorize(Roles = Roles.ChiefDoctor)]
     [HttpDelete("{id:int}")]
-    public IActionResult Delete(int id)
+    public async Task<IActionResult> Delete(int id, CancellationToken ct)
     {
-        var patient = db.Patients.FirstOrDefault(item => item.Id == id);
+        var patient = await db.Patients.FindAsync([id], ct);
         if (patient is null)
-            return NotFound(new { message = $"Пациент с Id {id} не найден." });
+            return NotFound();
 
         db.Patients.Remove(patient);
-        db.SaveChanges();
-        ClinicData.Spravki.RemoveAll(item => item.PatientId == id);
-        ClinicData.Appointments.RemoveAll(item => item.PatientId == id);
+        await db.SaveChangesAsync(ct);
         return NoContent();
+    }
+
+    [Authorize(Roles = Roles.Reception)]
+    [HttpPost("{id:int}/activation-code")]
+    public async Task<IActionResult> IssueActivationCode(int id, CancellationToken ct)
+    {
+        var patient = await db.Patients.FindAsync([id], ct);
+        if (patient is null)
+            return NotFound();
+        if (patient.Pin is null || await db.Accounts.AnyAsync(a => a.PatientId == id, ct))
+            return Conflict(new { message = "Для выдачи кода нужна карточка с ПИН без учётной записи." });
+
+        var code = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
+        patient.ActivationHash = ActivationCode.Hash(code);
+        patient.ActivationExpiresAt = DateTimeOffset.UtcNow.AddMinutes(15);
+        patient.Revision = Guid.NewGuid();
+        await db.SaveChangesAsync(ct);
+
+        Response.Headers.CacheControl = "no-store";
+        return Ok(new { activationCode = code, expiresAt = patient.ActivationExpiresAt });
+    }
+
+    private static bool InvalidBirthDate(DateTime value) =>
+        value == default || value.Date > DateTime.Today;
+
+    private static void CopyCard(PatientRequest input, Patient patient)
+    {
+        patient.Name = input.Name;
+        patient.BirthDate = input.BirthDate.Date;
+        patient.Phone = input.Phone;
+        patient.Email = input.Email;
+        patient.BloodType = input.BloodType;
+        patient.Revision = Guid.NewGuid();
     }
 }
