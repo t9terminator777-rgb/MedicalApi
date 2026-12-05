@@ -1,37 +1,39 @@
-@MedicalApi_HostAddress = http://localhost:5138
+@base = http://localhost:5046
+@token = PASTE_TEST_JWT_HERE
+@patientId = 3
+@activationCode = PASTE_TEST_ACTIVATION_CODE_HERE
 
-### Список пациентов
-GET {{MedicalApi_HostAddress}}/api/patients
-
-### Добавить пациента
-POST {{MedicalApi_HostAddress}}/api/patients
+### Вход
+POST {{base}}/api/auth/login
 Content-Type: application/json
 
 {
-  "name": "Тестовый пациент",
-  "birthDate": "2001-04-12",
-  "phone": "+996700000000",
-  "email": "test@example.com",
-  "bloodType": "B+"
+  "login": "chief_admin",
+  "password": "REPLACE_WITH_YOUR_TEST_PASSWORD"
 }
 
-### Список каталога справок
-GET {{MedicalApi_HostAddress}}/api/spravkatypes
+### Выдать код пациенту, под регистратором или главврачом
+POST {{base}}/api/patients/{{patientId}}/activation-code
+Authorization: Bearer {{token}}
 
-### Справки пациента 1
-GET {{MedicalApi_HostAddress}}/api/spravki?patientId=1
-
-### Создать справку для пациента 1 по виду 2
-POST {{MedicalApi_HostAddress}}/api/spravki
+### Регистрация пациента
+POST {{base}}/api/auth/register
 Content-Type: application/json
 
 {
-  "patientId": 1,
-  "spravkaTypeId": 2
+  "login": "test_patient",
+  "password": "REPLACE_WITH_A_TEST_PASSWORD",
+  "pin": "21203199850123",
+  "activationCode": "{{activationCode}}"
 }
 
-### Список справок по убыванию цены
-GET {{MedicalApi_HostAddress}}/api/spravki?sortBy=price&order=desc
+### Закрыто без входа
+GET {{base}}/api/patients
 
-### Список записей на приём
-GET {{MedicalApi_HostAddress}}/api/appointments
+### Своя карточка под токеном пациента
+GET {{base}}/api/me
+Authorization: Bearer {{token}}
+
+### Свои справки под токеном пациента
+GET {{base}}/api/me/spravki
+Authorization: Bearer {{token}}
