@@ -74,6 +74,30 @@ public class AccountsController(MedicalDbContext db, IPasswordHasher<Account> pa
         return Ok(new { account.Id, account.Role });
     }
 
+    [HttpPut("{id:int}/disabled")]
+    public async Task<IActionResult> SetDisabled(int id, DisableAccountRequest request, CancellationToken ct)
+    {
+        await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, ct);
+        if (!await IsStillActiveChief(ct))
+            return Forbid();
+
+        var account = await db.Accounts.FindAsync([id], ct);
+        if (account is null)
+            return NotFound();
+        if (!Roles.IsStaff(account.Role) || id == User.GetAccountId())
+            return Conflict(new { message = "Можно заблокировать учётную запись другого сотрудника." });
+
+        if (account.Disabled != request.Disabled)
+        {
+            account.Disabled = request.Disabled;
+            InvalidateSessions(account);
+            await db.SaveChangesAsync(ct);
+        }
+        await transaction.CommitAsync(ct);
+
+        return Ok(new { account.Id, account.Disabled });
+    }
+
     private Task<bool> IsStillActiveChief(CancellationToken ct) =>
         db.Accounts.AnyAsync(a => a.Id == User.GetAccountId() && a.Role == Roles.ChiefDoctor && !a.Disabled, ct);
 
