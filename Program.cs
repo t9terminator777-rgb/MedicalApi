@@ -17,7 +17,9 @@ var connection = builder.Configuration.GetConnectionString("MedicalDb")
     ?? "Host=localhost;Database=medical_api;Username=postgres";
 builder.Services.AddDbContext<MedicalDbContext>(options => options.UseNpgsql(connection));
 builder.Services.AddScoped<IPasswordHasher<Account>, PasswordHasher<Account>>();
+builder.Services.AddScoped<LoginAttempts>();
 builder.Services.AddDataProtection();
+builder.Services.AddSingleton<TotpCodes>();
 
 builder.Services.AddSingleton<JwtTokens>();
 builder.Services.AddAuthentication(JwtAuthenticationHandler.SchemeName)
